@@ -18,7 +18,7 @@ classdef aFitDCM < handle
         X       % posterior values resulting from optim
         Ep      % same as X but in structured space
         F       % posterior objective function value (deflt: Free Energy)
-        CP      % posterior parameter covariance in reduced space
+        CP      % parameter covariance: reduced in legacy mode, full in joint mode
         history % history from the optimisation (steps, partial derivatives)
         DD      % a helper structure for the embedded wrapdm function
         Y       % the stored data from DCM.xY.y
@@ -47,7 +47,203 @@ classdef aFitDCM < handle
     end
     
     methods
-                function obj = update_parameters(obj,P)
+        function initialise_joint(obj,DCM)
+            % Opt-in path only: immutable named priors and explicit states.
+            [J,DCM] = tvl_joint_prepare(DCM);
+            DCM.M.joint=J.config;
+            DCM.M.fixedpoint=false;
+            if isfield(DCM.M,'solvefixed'),DCM.M.solvefixed=false;end
+            obj.DCM=DCM;
+            obj.joint=J;
+            obj.ftype=1;
+            obj.nP=J.nParameters;
+            obj.nX=J.nStateCoordinates;
+            obj.x_base=J.statePrior;
+            obj.x_mask=J.stateIndices;
+            obj.x_prior_var=diag(J.coordinatePriorCovariance(obj.nP+1:end,obj.nP+1:end));
+            obj.pE=J.coordinatePriorMean;
+            obj.pC=diag(J.coordinatePriorCovariance);
+            obj.X=J.initialCoordinates;
+            obj.CP=J.parameterPriorCovariance;
+            obj.Ep=spm_unvec(J.parameterPrior+ ...
+                J.parameterBasis*obj.X(1:obj.nP),J.parameterTemplate);
+            obj.F=NaN;
+            obj.DD=DCM;
+            obj.DD.P=J.parameterPrior;
+            obj.DD.SP=J.parameterTemplate;
+            obj.DD.V=diag(J.parameterPriorCovariance);
+            obj.DD.cm=J.parameterBasis;
+            obj.opts=struct;
+            obj.opts.x0=J.initialCoordinates;
+            obj.opts.initialMean=J.initialCoordinates;
+            obj.opts.V=diag(J.coordinatePriorCovariance);
+            obj.opts.y=J.observed;
+            obj.opts.gc=J.config.gc;
+            obj.opts.equilibrium=J.config;
+            obj.Y=J.observed;
+        end
+
+        function [y,units,P] = joint_forward(obj,z)
+            [y,units,P]=tvl_joint_forward(z,obj.joint);
+        end
+
+        function run_joint(obj,maxit,plots)
+            % The original prior is NOT replaced by the starting estimate.
+            options=obj.opts;
+            options.plots=plots;
+            options.gc=obj.joint.config.gc;
+            options.equilibrium=obj.joint.config;
+            fun=@(z)obj.joint_forward(z);
+            [z,V,D,F,~,~,allm,scores,info]=fitVariationalLaplaceThermo_GC( ...
+                obj.joint.observed,fun,obj.joint.coordinatePriorMean, ...
+                obj.joint.coordinatePriorCovariance,maxit,1e-6,options);
+            [prediction,units,P]=obj.joint_forward(z);
+            assert(norm(prediction-info.prediction)<=1e-9*max(1,norm(prediction)), ...
+                'joint:Reproducibility','Fresh final prediction differs from the optimiser output.');
+            assert(norm(units.dx-info.flow)<=1e-9*max(1,norm(info.flow)), ...
+                'joint:Reproducibility','Fresh final flow differs from the optimiser output.');
+            obj.X=z;
+            obj.Ep=P;
+            obj.F=F;
+            obj.VV=V;
+            obj.D=D;
+            obj.allp=allm;
+            obj.history=info;
+            obj.trace=struct('coordinates',allm,'logJointScores',scores);
+            W=obj.joint.parameterBasis;
+            C=info.covariance;
+            nq=obj.joint.nParameters;
+            ix=nq+1:numel(z);
+            Jx=units.stateCoordinateJacobian;
+            obj.CP=W*C(1:nq,1:nq)*W';
+            obj.CP=(obj.CP+obj.CP')/2;
+            obj.joint.statePosterior=spm_unvec(units.x0, ...
+                reshape(obj.joint.statePrior,obj.joint.stateShape));
+            obj.joint.stateCovariance=Jx*C(ix,ix)*Jx';
+            obj.joint.parameterStateCovariance=W*C(1:nq,ix)*Jx';
+            obj.joint.coordinateCovariance=C;
+            obj.joint.lastCoordinates=z;
+            obj.joint.finalPrediction=prediction;
+            obj.joint.finalFlow=units.dx;
+            obj.joint.diagnostics=info;
+            obj.joint.stages{end+1}=struct('precision',obj.joint.config.precision, ...
+                'coordinates',z,'diagnostics',info);
+            obj.opts.initialMean=z;
+            obj.opts.x0=z;
+            if ~info.equilibriumWithinTolerance
+                warning('joint:ApproximateEquilibrium', ...
+                    ['Maximum scaled flow is %.3g (target %.3g). This is a ' ...
+                     'soft-constraint fit, not a verified fixed point.'], ...
+                    info.maxScaledFlow,obj.joint.config.flowTolerance);
+            end
+        end
+
+        function warm_start_joint(obj,P)
+            % Compatibility with update_parameters(Ep), without prior reset.
+            z=obj.joint.lastCoordinates;
+            if nargin>1 && ~isempty(P)
+                if isnumeric(P),P=spm_unvec(P,obj.joint.parameterTemplate);end
+                P=tvl_joint_align(obj.joint.parameterTemplate,P);
+                delta=full(spm_vec(P))-obj.joint.parameterPrior;
+                tolerance=obj.joint.config.complexTolerance*max(1,norm(real(delta),Inf));
+                assert(norm(imag(delta),Inf)<=tolerance,'joint:Initial', ...
+                    'Warm start changes an immutable imaginary prior branch.');
+                q=obj.joint.parameterBasis\real(delta);
+                assert(norm(obj.joint.parameterBasis*q-real(delta))<=1e-8*max(1,norm(delta)), ...
+                    'joint:Initial','Warm start changes a fixed prior direction.');
+                z(1:obj.joint.nParameters)=q;
+            end
+            obj.joint.lastCoordinates=z;
+            obj.opts.initialMean=z;
+            obj.opts.x0=z;
+        end
+
+        function set_equilibrium_precision(obj,value)
+            % Explicit continuation; same priors, new constraint precision.
+            assert(isstruct(obj.joint) && isfield(obj.joint,'enabled') && obj.joint.enabled, ...
+                'joint:Mode','Enable DCM.M.joint before constructing the fitter.');
+            value=full(value(:));
+            if isscalar(value),value=repmat(value,numel(obj.joint.statePrior),1);end
+            assert(isreal(value) && numel(value)==numel(obj.joint.statePrior) && ...
+                all(isfinite(value)) && all(value>0), ...
+                'joint:Precision','Equilibrium precision must be positive and cover every flow state.');
+            obj.joint.config.precision=value;
+            obj.opts.equilibrium.precision=value;
+            obj.DCM.M.joint.precision=value;
+        end
+
+        function DCM = export_joint_dcm(obj)
+            assert(isstruct(obj.joint) && isfield(obj.joint,'statePosterior'), ...
+                'joint:Export','Run joint estimation before exporting.');
+            DCM=obj.DCM;
+            DCM.Ep=obj.Ep;
+            DCM.Cp=obj.CP; % FULL original parameter coordinates, marginal over states.
+            DCM.Cx=obj.joint.stateCovariance;
+            DCM.Cpx=obj.joint.parameterStateCovariance;
+            DCM.F=obj.F;
+            DCM.M.x=obj.joint.statePosterior;
+            DCM.M.fixedpoint=false;
+            if isfield(DCM.M,'solvefixed'),DCM.M.solvefixed=false;end
+            if isfield(DCM.M,'sim'),DCM.M=rmfield(DCM.M,'sim');end
+            % Time series and system objects from an earlier fit are stale.
+            for oldField={'series','G'}
+                if isfield(DCM,oldField{1}),DCM=rmfield(DCM,oldField{1});end
+            end
+            DCM.M.joint=obj.joint.config;
+            DCM.M.joint.statePriorMean=reshape(obj.joint.statePrior,obj.joint.stateShape);
+            DCM.M.joint.initialState=obj.joint.statePosterior;
+            DCM.M.joint.initialParameters=obj.Ep;
+            DCM.pred=spm_unvec(obj.joint.finalPrediction,obj.joint.dataTemplate);
+            if isfield(DCM.M,'Hz'),DCM.w=DCM.M.Hz(:);end
+            DCM.joint=obj.joint;
+            DCM.joint.parameterCovarianceCoordinates='spm_vec(original_pE), full marginal';
+            DCM.joint.stateCovarianceCoordinates='spm_vec(M.x), native-state delta approximation';
+            DCM.joint.scoreInterpretation=obj.joint.diagnostics.scoreInterpretation;
+            DCM.joint.posteriorFlowNorm=norm(obj.joint.finalFlow);
+            % Do not leave an earlier fit's metrics attached to this result.
+            if isfield(DCM,'review')
+                DCM.joint.sourceReview=DCM.review;
+            else
+                DCM.review=struct;
+            end
+            stale={'metrics','unsmoothedMetrics','distance','refits','complexFields'};
+            for k=1:numel(stale)
+                if isfield(DCM.review,stale{k}),DCM.review=rmfield(DCM.review,stale{k});end
+            end
+            DCM.review.version='2026-12-14-joint-equilibrium-v1';
+            DCM.review.jointConfig=obj.joint.config;
+            DCM.review.jointStopReason=obj.joint.diagnostics.stopReason;
+            target=spm_vec(DCM.xY.y);
+            prediction=obj.joint.finalPrediction;
+            sst=sum((target-mean(target)).^2);
+            DCM.review.metrics.all.R2=NaN;
+            if sst>0
+                DCM.review.metrics.all.R2=1-sum((target-prediction).^2)/sst;
+            end
+            if isfield(DCM.M,'Hz') && numel(DCM.M.Hz)==numel(target)
+                gamma=DCM.M.Hz(:)>=30 & DCM.M.Hz(:)<=90;
+                DCM.review.metrics.gamma.R2=NaN;
+                if nnz(gamma)>1
+                    sst=sum((target(gamma)-mean(target(gamma))).^2);
+                    if sst>0
+                        DCM.review.metrics.gamma.R2= ...
+                            1-sum((target(gamma)-prediction(gamma)).^2)/sst;
+                    end
+                end
+            end
+            try
+                [~,A]=feval(DCM.M.f,DCM.M.x,obj.joint.config.inputMean,DCM.Ep,DCM.M);
+                DCM.joint.maxRealUndelayedEigenvalue=max(real(eig(full(A))));
+            catch ME
+                DCM.joint.dynamicsDiagnosticError=ME.message;
+            end
+        end
+
+        function obj = update_parameters(obj,P)
+            if isstruct(obj.joint) && isfield(obj.joint,'enabled') && obj.joint.enabled
+                obj.warm_start_joint(P);
+                return
+            end
             % after contruction, allow updating object priors
             P        = spm_unvec( spm_vec(P), obj.DCM.M.pE);
             obj.DD.P = spm_vec(P);
@@ -55,7 +251,8 @@ classdef aFitDCM < handle
             % also save the optimisation hisotry structure from each call
             % to the optimimser
             try obj.hist = [obj.hist; obj.history];
-            catch obj.hist = obj.history;
+            catch
+                obj.hist = obj.history;
             end
 
             try obj.hist = [obj.hist {obj.allp}];
@@ -70,6 +267,11 @@ classdef aFitDCM < handle
             % Class constructor - initates the options structure for the
             % optimisation
             obj.DCM = DCM;
+            if isfield(DCM.M,'joint') && isfield(DCM.M.joint,'enabled') && ...
+                    DCM.M.joint.enabled
+                obj.initialise_joint(DCM);
+                return
+            end
             
             if nargin > 1 && ~isempty(ftype)
                 % wrapped function
@@ -168,6 +370,10 @@ classdef aFitDCM < handle
 
         %function [y,PP,s,t,centrefreqs] = wrapdm(obj,Px,varargin)
         function [y,PP,x] = wrapdm(obj,Px,varargin)
+            if isstruct(obj.joint) && isfield(obj.joint,'enabled') && obj.joint.enabled
+                [y,x,PP] = obj.joint_forward(Px);
+                return
+            end
             % wraps the DCM/SPM integrator function into a f(P)
             % anonymous-like function accepting a reduced parameter vector
             % and returning the model output
@@ -750,6 +956,10 @@ classdef aFitDCM < handle
                 
             end
 
+            if isstruct(obj.joint) && isfield(obj.joint,'enabled') && obj.joint.enabled
+                obj.run_joint(maxit,vopts.plots);
+                return
+            end
             %vopts.gc.order=1;
 
             x0  = obj.opts.x0(:);
@@ -790,6 +1000,10 @@ classdef aFitDCM < handle
 
             end
 
+            if isstruct(obj.joint) && isfield(obj.joint,'enabled') && obj.joint.enabled
+                obj.run_joint(maxit,vopts.plots);
+                return
+            end
             %vopts.gc.order=1;
 
             x0  = obj.opts.x0(:);
@@ -1150,4 +1364,5 @@ classdef aFitDCM < handle
     end
 
 end
+
 

@@ -27,6 +27,13 @@ function [m, V, D, logL, iter, sigma2, allm, all_elbo] = ...
 %   m, V, D, logL, iter, sigma2, allm, all_elbo 
 %
 % AS2025 http://cpnslab.com
+%
+% 2026-12-14 score-consistency fix: evaluate each proposed parameter vector
+% through f before accepting it. Prediction, likelihood, curvature, noise
+% and prior all belong to that same vector. Keep the existing thermoVL
+% equations; no joint-state parameters or equilibrium penalty are added.
+% allm and all_elbo include the initial point and accepted/reverted points.
+% iter is the best update index (0 denotes the initial point).
 
 
 % ---------------- Defaults ----------------
@@ -83,8 +90,7 @@ D           = diag(diag(S0) - sum(V.^2,2));
 % Noise & tracking
 epsilon = 1e-6; beta = 1e-3; nu = 3;
 sigma2  = ones(n,1);               % heteroscedastic *in GC space*
-allm = m; all_elbo = []; best_elbo = -Inf;
-best_iter = 1; sigma2_best = sigma2;
+allm = m; all_elbo = [];
 if opts.plots, fw = figure('position',[140 140 1550 820]); end
 
 % Prior precision helper
@@ -100,8 +106,114 @@ end
 H_prior = R'\(R\eye(P));          
 
 % ---------------- Main loop ----------------
-for iter_i = 1:maxIter
-    % Model predictions (optionally derivatives from model)
+current=evaluate_gc_point(y,f,m,m0,T,E,sqrtGamma,H_prior,q,k,opts);
+best=current;
+best_iter=0;
+all_elbo=current.logL;
+for iter_i=1:maxIter
+    % Same thermoVL direction and trust cap, at the accepted current point.
+    dm=solve_pd(current.precision,current.gradient);
+    maxStep=1.0;
+    if norm(dm)>maxStep,dm=dm*(maxStep/norm(dm));end
+    m_prev=current.m;
+    accepted=false;
+    lastTrialError='';
+    % Full proposal followed by at most eight halvings. Every comparison
+    % uses the SAME full GC score, including its curvature/entropy term.
+    for backtrack=0:8
+        m_try=m_prev+(0.5^backtrack)*dm;
+        try
+            trial=evaluate_gc_point(y,f,m_try,m0,T,E,sqrtGamma,H_prior,q,k,opts);
+        catch ME
+            lastTrialError=ME.message;
+            continue
+        end
+        if trial.logL>=current.logL
+            current=trial;
+            accepted=true;
+            break
+        end
+    end
+    % Record only the accepted point, or the unchanged point after rejection.
+    m=current.m;
+    dm=m-m_prev;
+    logL=current.logL;
+    allm(:,end+1)=m; %#ok<AGROW>
+    all_elbo(end+1)=logL; %#ok<AGROW>
+    if accepted && logL>=best.logL
+        best=current;
+        best_iter=iter_i;
+    end
+
+    % ====== Per-order plots (0..q): the accepted prediction ======
+    if opts.plots
+        figure(fw); clf;
+
+        nCols = max(q+1, 2);
+        nRows = 2;
+        t = 1:T;
+
+        % Per-order fits
+        for kOrd = 0:q
+            subplot(nRows, nCols, kOrd+1);
+            yo  = current.y_orders{kOrd+1};
+            yho = current.yhat_orders{kOrd+1};
+            plot(t, yo, 'k', 'LineWidth', 1); hold on;
+            plot(t, yho, 'r', 'LineWidth', 1.5); hold off;
+            if kOrd==0
+                ttl = 'Order 0 (signal)';
+            else
+                ttl = sprintf('Order %d (D^{%d}y)', kOrd, kOrd);
+            end
+            title(ttl);
+            grid on; box on;
+            xlabel('Sample'); ylabel('Value');
+            legend({'Observed','Model'},'Location','best');
+        end
+
+        % ELBO trajectory
+        subplot(nRows, nCols, nCols+1);
+        plot(1:numel(all_elbo), all_elbo, '-o'); title('ELBO'); grid on; box on;
+        xlabel('Iteration');
+
+        % Step size
+        subplot(nRows, nCols, nCols+2);
+        semilogy(abs(dm),'o'); title('|dm|'); grid on; box on;
+        xlabel('Parameter index');
+
+        drawnow;
+    end
+
+    if ~accepted
+        if isempty(lastTrialError)
+            fprintf('No improving step @ %d; keeping the current posterior.\n',iter_i);
+        else
+            fprintf('No acceptable step @ %d; last trial error: %s\n',iter_i,lastTrialError);
+        end
+        break
+    end
+    if norm(dm)<tol
+        fprintf('Converged @ %d\n',iter_i);
+        break
+    end
+    fprintf('it %3d | ELBO %.4f | ||dm||=%.3e\n',iter_i,logL,norm(dm));
+end
+
+% All returned summaries were evaluated together at this best point.
+m=best.m;
+V=best.V;
+D=best.D;
+sigma2=best.sigma2;
+logL=best.logL;
+iter=best_iter;
+end
+
+% ---------- helpers ----------
+function point = evaluate_gc_point(y,f,m,m0,T,E,sqrtGamma,H_prior,q,k,opts)
+% Complete thermoVL GC evaluation at ONE parameter vector.
+% f(m) includes the caller's transfer-function fixed-point solve.
+n=T*(q+1);
+epsilon=1e-6; beta=1e-3; nu=3;
     try
         [yhat, dY_model] = f(m);
     catch
@@ -141,11 +253,6 @@ for iter_i = 1:maxIter
     Wsqrt  = spdiags(1./sqrt(max(epsilon,sigma2)), 0, n, n);
     RW     = Wsqrt * R;
     RWg    = sqrtGamma * RW;
-    % perhaps we shuold use RWg not just R below so that the likelihood is
-    % also k-th derivative informed
-    logL_lik = -0.5 * (sum((R.^2)./sigma2) + sum(log(2*pi*sigma2))) ...
-               -0.5 * sum(log(lam + eps));  % constant in params; ok to include/exclude consistently
-
     Rg = sqrtGamma * R;                    % weighted residuals
     logL_lik = -0.5 * (sum((Rg.^2)./sigma2) + sum(log(2*pi*sigma2)));
 
@@ -210,29 +317,7 @@ for iter_i = 1:maxIter
     Dr     = max(Dr, 1e-8);
 
     H_elbo = Vr*Vr' + diag(Dr);
-    dm = solve_pd(H_elbo, g);
-
-    % Trust region
-    maxStep = 1.0;
-    if norm(dm) > maxStep, dm = dm * (maxStep/norm(dm)); end
-
-    m_prev = m;
-    m      = m + dm;
-    allm   = [allm m]; %#ok<AGROW>
-
-    % ELBO components
-    logL_prior   = -0.5 * ((m - m0)' * H_prior * (m - m0));
-    % try
-    %     Lchol = chol(H_elbo,'lower');
-    %     logdetH = 2*sum(log(diag(Lchol)));
-    % catch
-    %     Lchol = chol(H_elbo + 1e-6*eye(size(H_elbo)),'lower');
-    %     logdetH = 2*sum(log(diag(Lchol)));
-    % end
-    % logL_entropy = -0.5 * logdetH;
-
-
-    % --- Entropy term: log |H_elbo| with robust PD handling ---
+    logL_prior = -0.5 * ((m - m0)' * H_prior * (m - m0));
 
     % Symmetrise to remove tiny asymmetries
     H_elbo = (H_elbo + H_elbo')/2;
@@ -288,98 +373,20 @@ for iter_i = 1:maxIter
 
 
 
-    logL = logL_lik + logL_prior + logL_entropy;
-    all_elbo = [all_elbo, logL]; %#ok<AGROW>
-
-    % Backtracking if ELBO drops
-    if numel(all_elbo) > 1 && logL < all_elbo(end-1)
-        step = 0.5; improved = false; tries = 0;
-        while ~improved && tries < 8
-            tries = tries+1;
-            m_try = m_prev + (step^tries)*dm;
-            [logL_try] = quick_elbo_gc(y, f, m_try, m0, T, E, Wsqrt, sqrtGamma, H_prior, q);
-            if logL_try > logL
-                m = m_try; logL = logL_try; improved = true;
-                all_elbo(end) = logL;
-            end
-        end
-        if ~improved
-            m = m_prev; logL = all_elbo(end-1);
-            all_elbo(end) = logL;
-        end
+    point.m=m;
+    point.gradient=g;
+    point.precision=H_elbo;
+    point.V=Vr;
+    point.D=Dr;
+    point.sigma2=sigma2;
+    point.logL=logL_lik+logL_prior+logL_entropy;
+    point.y_orders=y_orders;
+    point.yhat_orders=yhat_orders;
+    if ~isfinite(point.logL) || ~isreal(point.logL)
+        error('ThermoVL:InvalidScore','Nonfinite or complex GC score at this parameter vector.');
     end
-
-    % ====== Track best posterior ======
-    if iter_i == 1 || logL > best_elbo
-        best_elbo   = logL;
-        m_best      = m;
-        V_best      = Vr;
-        D_best      = Dr;
-        sigma2_best = sigma2;
-        best_iter   = iter_i;
-        y_orders_best    = y_orders;    %#ok<NASGU>
-        yhat_orders_best = yhat_orders; %#ok<NASGU>
-    end
-
-    % ====== Per-order plots (0..q) ======
-    if opts.plots
-        figure(fw); clf;
-
-        nCols = max(q+1, 2);
-        nRows = 2;
-        t = 1:T;
-
-        % Per-order fits
-        for kOrd = 0:q
-            subplot(nRows, nCols, kOrd+1);
-            yo  = y_orders{kOrd+1};
-            yho = yhat_orders{kOrd+1};
-            plot(t, yo, 'k', 'LineWidth', 1); hold on;
-            plot(t, yho, 'r', 'LineWidth', 1.5); hold off;
-            if kOrd==0
-                ttl = 'Order 0 (signal)';
-            else
-                ttl = sprintf('Order %d (D^{%d}y)', kOrd, kOrd);
-            end
-            title(ttl);
-            grid on; box on;
-            xlabel('Sample'); ylabel('Value');
-            legend({'Observed','Model'},'Location','best');
-        end
-
-        % ELBO trajectory
-        subplot(nRows, nCols, nCols+1);
-        plot(1:numel(all_elbo), all_elbo, '-o'); title('ELBO'); grid on; box on;
-        xlabel('Iteration');
-
-        % Step size
-        subplot(nRows, nCols, nCols+2);
-        semilogy(abs(dm),'o'); title('|dm|'); grid on; box on;
-        xlabel('Parameter index');
-
-        drawnow;
-    end
-
-    % Convergence
-    if norm(dm) < tol
-        fprintf('Converged @ %d\n', iter_i);
-        break;
-    end
-
-    fprintf('it %3d | ELBO %.4f | ||dm||=%.3e\n', iter_i, logL, norm(dm));
 end
 
-% ====== Return the best posterior ======
-m     = m_best;
-V     = V_best;
-D     = D_best;
-sigma2= sigma2_best;
-logL  = best_elbo;
-iter  = best_iter;
-
-end
-
-% ---------- helpers ----------
 function H = computeObjectiveHessianGC(y, f, m, T, E, sqrtGamma, sigma2, q, opts)
 % Finite-difference Hessian of the GC weighted data objective:
 %   Phi(m) = 0.5 * sum( Rg(m).^2 ./ sigma2 )
@@ -526,20 +533,6 @@ function dm = solve_pd(H, g)
 end
 
 
-function [logL] = quick_elbo_gc(y, f, m, m0, T, E, Wsqrt, sqrtGamma, H_prior, q)
-% fast ELBO proxy used only for backtracking comparison
-yhat = f(m); yhat = yhat(:);
-r0   = y - yhat;
-R    = r0;
-for kOrd=1:q, R=[R; E{kOrd+1}*r0]; end
-sigma2 = (R.^2 + 1e-3) ./ (3 + R.^2/2);  % same form as main
-RW  = Wsqrt * R;
-RWg = sqrtGamma * RW;
-logL_lik   = -0.5 * (sum((R.^2)./max(1e-6,sigma2)) + sum(log(2*pi*max(1e-6,sigma2))));
-logL_prior = -0.5 * ((m - m0)') * H_prior * (m - m0); % zero; structurally here for completeness
-logL = logL_lik + logL_prior; % entropy omitted for speed (ok for comparison)
-end
-
 function J = computeJacobian(f, x, T)
 % central difference Jacobian on model output vector (length T)
 epsi = 1e-6;
@@ -570,5 +563,6 @@ D2  = pdist2(idx, idx).^2;        % squared distance on index line
 K   = exp(-D2/(2*lengthScale^2));
 K   = K + 1e-6*eye(n);            % jitter for PD
 end
+
 
 
